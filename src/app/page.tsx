@@ -1,6 +1,6 @@
 "use client";
 
-import { ChangeEvent, FormEvent, useMemo, useState } from "react";
+import { ChangeEvent, FormEvent, useEffect, useMemo, useState } from "react";
 import styles from "./page.module.css";
 
 type CleanerSummary = {
@@ -41,6 +41,30 @@ type AnalysisResult = {
   summary: CleanerSummary[];
 };
 
+
+type NacalculatieNotFoundName = {
+  name: string;
+  medewerker: string;
+  reason: string;
+};
+
+type NacalculatieFillApiResult = {
+  fileName: string;
+  sheetName: string;
+  day: string;
+  headerRowNumber: number;
+  filledRows: number;
+  notFound: NacalculatieNotFoundName[];
+  warnings: string[];
+  workbookBase64: string;
+};
+
+type NacalculatieFillResult = Omit<NacalculatieFillApiResult, "workbookBase64"> & {
+  downloadUrl: string;
+};
+
+const DUTCH_DAY_OPTIONS = ["Maandag", "Dinsdag", "Woensdag", "Donderdag", "Vrijdag", "Zaterdag", "Zondag"];
+
 const numberFormatter = new Intl.NumberFormat("nl-BE", {
   minimumFractionDigits: 0,
   maximumFractionDigits: 2,
@@ -53,6 +77,17 @@ function formatCount(value: number): string {
 function csvEscape(value: string | number): string {
   const stringValue = String(value);
   return /[",\n;]/.test(stringValue) ? `"${stringValue.replaceAll('"', '""')}"` : stringValue;
+}
+
+function base64ToBlob(base64: string, mimeType: string): Blob {
+  const binaryString = window.atob(base64);
+  const bytes = new Uint8Array(binaryString.length);
+
+  for (let index = 0; index < binaryString.length; index += 1) {
+    bytes[index] = binaryString.charCodeAt(index);
+  }
+
+  return new Blob([bytes], { type: mimeType });
 }
 
 function personnelDisplay(summaryRow: CleanerSummary): string {
@@ -100,10 +135,22 @@ function valueClassName(value: number, activeClassName: string, extraClassName?:
 export default function Home() {
   const [planningFile, setPlanningFile] = useState<File | null>(null);
   const [personnelFile, setPersonnelFile] = useState<File | null>(null);
+  const [nacalculatieFile, setNacalculatieFile] = useState<File | null>(null);
+  const [selectedNacalculatieDay, setSelectedNacalculatieDay] = useState(DUTCH_DAY_OPTIONS[0]);
   const [result, setResult] = useState<AnalysisResult | null>(null);
+  const [fillResult, setFillResult] = useState<NacalculatieFillResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
+  const [isFilling, setIsFilling] = useState(false);
   const [selectedRowKey, setSelectedRowKey] = useState<string | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (fillResult?.downloadUrl) {
+        URL.revokeObjectURL(fillResult.downloadUrl);
+      }
+    };
+  }, [fillResult?.downloadUrl]);
 
   const typeTotals = useMemo(() => {
     if (!result) return {};
@@ -153,6 +200,7 @@ export default function Home() {
     setIsLoading(true);
     setError(null);
     setResult(null);
+    setFillResult(null);
     setSelectedRowKey(null);
 
     try {
@@ -172,6 +220,60 @@ export default function Home() {
       setError(caughtError instanceof Error ? caughtError.message : "The files could not be analyzed.");
     } finally {
       setIsLoading(false);
+    }
+  }
+
+  async function handleFillNacalculatie() {
+    if (!result) {
+      setError("Run the analysis first.");
+      return;
+    }
+
+    if (!nacalculatieFile) {
+      setError("Choose the Nacalculatie Excel file first.");
+      return;
+    }
+
+    const formData = new FormData();
+    formData.append("nacalculatieFile", nacalculatieFile);
+    formData.append("day", selectedNacalculatieDay);
+    formData.append("analysisResult", JSON.stringify({ types: result.types, summary: result.summary }));
+
+    setIsFilling(true);
+    setError(null);
+    setFillResult(null);
+
+    try {
+      const response = await fetch("/api/fill-nacalculatie", {
+        method: "POST",
+        body: formData,
+      });
+      const payload = (await response.json()) as NacalculatieFillApiResult & { error?: string };
+
+      if (!response.ok) {
+        throw new Error(payload.error ?? "The Nacalculatie file could not be filled.");
+      }
+
+      const mimeType = payload.fileName.toLowerCase().endsWith(".xlsm")
+        ? "application/vnd.ms-excel.sheet.macroEnabled.12"
+        : "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+      const workbookBlob = base64ToBlob(payload.workbookBase64, mimeType);
+      const downloadUrl = URL.createObjectURL(workbookBlob);
+
+      setFillResult({
+        fileName: payload.fileName,
+        sheetName: payload.sheetName,
+        day: payload.day,
+        headerRowNumber: payload.headerRowNumber,
+        filledRows: payload.filledRows,
+        notFound: payload.notFound,
+        warnings: payload.warnings,
+        downloadUrl,
+      });
+    } catch (caughtError) {
+      setError(caughtError instanceof Error ? caughtError.message : "The Nacalculatie file could not be filled.");
+    } finally {
+      setIsFilling(false);
     }
   }
 
@@ -242,9 +344,9 @@ export default function Home() {
         <p className={styles.eyebrow}>Planning analyzer</p>
         <h1>Totals per cleaner and house type</h1>
         <p className={styles.description}>
-          Upload your Planning Excel file and your Personeel Excel file. The app counts houses, Huisdieren and Bed
-          opmaak totals, then matches each non-excluded cleaner with the Personeel sheet by Planning Naam. Rows without
-          a Personeel match are marked light red. PO, PF and PS agency rows are excluded from this matching rule.
+          Upload your Planning Excel file and your Personeel Excel file to generate totals. You can also upload a
+          Nacalculatie workbook, choose a Dutch day sheet, and fill that sheet with the generated house, Huisdieren and
+          Bed opmaak totals. Rows without a Personeel match are marked light red; Youngones are filled per person in Nacalculatie.
         </p>
       </section>
 
@@ -258,6 +360,7 @@ export default function Home() {
               setPlanningFile(event.target.files?.[0] ?? null);
               setError(null);
               setResult(null);
+              setFillResult(null);
               setSelectedRowKey(null);
             }}
           />
@@ -272,9 +375,41 @@ export default function Home() {
               setPersonnelFile(event.target.files?.[0] ?? null);
               setError(null);
               setResult(null);
+              setFillResult(null);
               setSelectedRowKey(null);
             }}
           />
+        </label>
+
+        <label className={styles.fileLabel}>
+          Nacalculatie Excel file
+          <input
+            type="file"
+            accept=".xlsx,.xls,.xlsm"
+            onChange={(event: ChangeEvent<HTMLInputElement>) => {
+              setNacalculatieFile(event.target.files?.[0] ?? null);
+              setError(null);
+              setFillResult(null);
+            }}
+          />
+        </label>
+
+        <label className={styles.fileLabel}>
+          Nacalculatie day
+          <select
+            value={selectedNacalculatieDay}
+            onChange={(event: ChangeEvent<HTMLSelectElement>) => {
+              setSelectedNacalculatieDay(event.target.value);
+              setError(null);
+              setFillResult(null);
+            }}
+          >
+            {DUTCH_DAY_OPTIONS.map((day) => (
+              <option key={day} value={day}>
+                {day}
+              </option>
+            ))}
+          </select>
         </label>
 
         <button className={styles.primaryButton} type="submit" disabled={!planningFile || !personnelFile || isLoading}>
@@ -292,9 +427,19 @@ export default function Home() {
               <h2>{result.fileName}</h2>
               <p className={styles.resultSubline}>Personeel file: {result.personnelFileName}</p>
             </div>
-            <button className={styles.secondaryButton} type="button" onClick={downloadCsv}>
-              Download CSV
-            </button>
+            <div className={styles.resultsActions}>
+              <button
+                className={styles.secondaryButton}
+                type="button"
+                onClick={handleFillNacalculatie}
+                disabled={!nacalculatieFile || isFilling}
+              >
+                {isFilling ? "Filling..." : "Fill in Nacalculatie"}
+              </button>
+              <button className={styles.secondaryButton} type="button" onClick={downloadCsv}>
+                Download CSV
+              </button>
+            </div>
           </div>
 
           <div className={styles.statsGrid}>
@@ -347,6 +492,56 @@ export default function Home() {
               <strong>{formatCount(result.sharedRows)}</strong>
             </article>
           </div>
+
+          {fillResult && (
+            <section className={styles.nacalculatiePanel}>
+              <div className={styles.nacalculatiePanelHeader}>
+                <div>
+                  <h3>Nacalculatie filled</h3>
+                  <p>
+                    Sheet {fillResult.sheetName}, header row {fillResult.headerRowNumber}. Filled rows: {formatCount(fillResult.filledRows)}.
+                  </p>
+                </div>
+                <a className={styles.downloadLink} href={fillResult.downloadUrl} download={fillResult.fileName}>
+                  Download filled file
+                </a>
+              </div>
+
+              {fillResult.warnings.length > 0 && (
+                <div className={styles.warningBox}>
+                  {fillResult.warnings.map((warning) => (
+                    <p key={warning}>{warning}</p>
+                  ))}
+                </div>
+              )}
+
+              <div className={styles.notFoundBlock}>
+                <h4>Not found names in Nacalculatie</h4>
+                {fillResult.notFound.length === 0 ? (
+                  <p>All generated rows were matched in the selected Nacalculatie sheet.</p>
+                ) : (
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Name searched</th>
+                        <th>Medewerker / Uitzendbureau</th>
+                        <th>Reason</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {fillResult.notFound.map((row) => (
+                        <tr key={`${row.name}-${row.medewerker}-${row.reason}`}>
+                          <td>{row.name}</td>
+                          <td>{row.medewerker}</td>
+                          <td>{row.reason}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+            </section>
+          )}
 
           <div className={styles.legend} aria-label="Table color legend">
             <span><i className={styles.legendCleaned}></i> Cleaned houses</span>
