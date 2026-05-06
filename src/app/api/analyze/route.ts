@@ -10,6 +10,9 @@ type CleanerSummary = {
   byType: Record<string, number>;
   huisdieren: number;
   bedOpmaak: number;
+  personnelName: string | null;
+  personnelMatched: boolean;
+  personnelCheckExcluded: boolean;
   isAgency?: boolean;
   agencyCode?: string;
   members?: CleanerSummary[];
@@ -17,7 +20,9 @@ type CleanerSummary = {
 
 type AnalysisResult = {
   fileName: string;
+  personnelFileName: string;
   sheetName: string;
+  personnelSheetName: string;
   headerRowNumber: number;
   typeColumn: string;
   employeeColumn: string;
@@ -29,6 +34,10 @@ type AnalysisResult = {
   agencyTotal: number;
   huisdierenTotal: number;
   bedOpmaakTotal: number;
+  personnelRecords: number;
+  personnelMatchedRows: number;
+  personnelUnmatchedRows: number;
+  personnelExcludedRows: number;
   types: string[];
   summary: CleanerSummary[];
 };
@@ -51,17 +60,58 @@ type AgencyBucket = {
   members: Record<string, CleanerTotals>;
 };
 
+type PersonnelRecord = {
+  planningName: string;
+  displayName: string;
+  type: string;
+};
+
+type PersonnelIndex = {
+  fileName: string;
+  sheetName: string;
+  records: Map<string, PersonnelRecord>;
+  usableRecords: number;
+};
+
+type BaseCleanerSummary = {
+  cleaner: string;
+  total: number;
+  byType: Record<string, number>;
+  huisdieren: number;
+  bedOpmaak: number;
+  isAgency?: boolean;
+  agencyCode?: string;
+  members?: BaseCleanerSummary[];
+};
+
+type PlanningAnalysisWithoutPersonnel = Omit<
+  AnalysisResult,
+  | "personnelFileName"
+  | "personnelSheetName"
+  | "personnelRecords"
+  | "personnelMatchedRows"
+  | "personnelUnmatchedRows"
+  | "personnelExcludedRows"
+  | "summary"
+> & {
+  summary: BaseCleanerSummary[];
+};
+
 const PLANNING_SHEET_NAME = "planning";
+const PERSONNEL_SHEET_NAME = "personeel";
 const TYPE_HEADER = "type";
 const HSD_HEADER = "hsd";
 const BED_OPMAAK_HEADER = "bed opmaak";
+const PERSONNEL_FIRST_NAME_HEADER = "voornaam";
+const PERSONNEL_LAST_NAME_HEADER = "naam";
+const PERSONNEL_PLANNING_NAME_HEADER = "planning naam";
 const EMPLOYEE_HEADERS = new Set(["medewerker", "medewerkers"]);
+const PERSONNEL_CHECK_EXCLUDED_AGENCY_CODES = new Set(["PO", "PF", "PS"]);
 
 const AGENCY_RULES: AgencyRule[] = [
   { prefix: "PO", company: "Power Option" },
   { prefix: "PF", company: "Power Flex" },
   { prefix: "PS", company: "Power Schoon" },
-  { prefix: "YO", company: "Youngones" },
 ];
 
 function normalize(value: unknown): string {
@@ -129,14 +179,14 @@ function getAgencyRule(employeeName: string): AgencyRule | null {
   return AGENCY_RULES.find((rule) => normalizedEmployee.startsWith(rule.prefix)) ?? null;
 }
 
-function findPlanningSheet(workbook: XLSX.WorkBook): string | undefined {
+function findSheet(workbook: XLSX.WorkBook, normalizedExpectedSheetName: string): string | undefined {
   return (
-    workbook.SheetNames.find((sheetName) => normalize(sheetName) === PLANNING_SHEET_NAME) ??
-    workbook.SheetNames.find((sheetName) => normalize(sheetName).includes(PLANNING_SHEET_NAME))
+    workbook.SheetNames.find((sheetName) => normalize(sheetName) === normalizedExpectedSheetName) ??
+    workbook.SheetNames.find((sheetName) => normalize(sheetName).includes(normalizedExpectedSheetName))
   );
 }
 
-function findHeaderRow(rows: unknown[][]) {
+function findPlanningHeaderRow(rows: unknown[][]) {
   for (let rowIndex = 0; rowIndex < rows.length; rowIndex += 1) {
     const normalizedCells = rows[rowIndex].map(normalize);
     const typeColumnIndex = normalizedCells.findIndex((cell) => cell === TYPE_HEADER);
@@ -156,7 +206,36 @@ function findHeaderRow(rows: unknown[][]) {
   return null;
 }
 
-function toSummaryRow(cleaner: string, totals: CleanerTotals): CleanerSummary {
+function findPersonnelColumnIndexes(headerRow: unknown[]) {
+  const normalizedCells = headerRow.map(normalize);
+  const firstNameColumnIndex = normalizedCells.findIndex((cell) => cell === PERSONNEL_FIRST_NAME_HEADER);
+  const lastNameColumnIndex = normalizedCells.findIndex((cell) => cell === PERSONNEL_LAST_NAME_HEADER);
+  const planningNameColumnIndex = normalizedCells.findIndex((cell) => cell === PERSONNEL_PLANNING_NAME_HEADER);
+
+  if (firstNameColumnIndex === -1 || lastNameColumnIndex === -1 || planningNameColumnIndex === -1) {
+    return null;
+  }
+
+  return {
+    firstNameColumnIndex,
+    lastNameColumnIndex,
+    planningNameColumnIndex,
+    typeColumnIndex: normalizedCells.findIndex((cell) => cell === TYPE_HEADER),
+  };
+}
+
+function formatPersonnelName(lastName: string, firstName: string): string {
+  const cleanedLastName = lastName.trim();
+  const cleanedFirstName = firstName.trim();
+
+  if (cleanedLastName && cleanedFirstName) {
+    return `${cleanedLastName}, ${cleanedFirstName}`;
+  }
+
+  return cleanedLastName || cleanedFirstName;
+}
+
+function toSummaryRow(cleaner: string, totals: CleanerTotals): BaseCleanerSummary {
   const roundedByType = Object.fromEntries(
     Object.entries(totals.byType).map(([type, value]) => [type, roundCount(value)]),
   );
@@ -170,11 +249,8 @@ function toSummaryRow(cleaner: string, totals: CleanerTotals): CleanerSummary {
   };
 }
 
-function analyzePlanningSheet(
-  workbook: XLSX.WorkBook,
-  fileName: string,
-): AnalysisResult {
-  const sheetName = findPlanningSheet(workbook);
+function analyzePlanningSheet(workbook: XLSX.WorkBook, fileName: string): PlanningAnalysisWithoutPersonnel {
+  const sheetName = findSheet(workbook, PLANNING_SHEET_NAME);
 
   if (!sheetName) {
     throw new Error('I could not find a sheet named "Planning".');
@@ -188,7 +264,7 @@ function analyzePlanningSheet(
     raw: false,
   }) as unknown[][];
 
-  const header = findHeaderRow(rows);
+  const header = findPlanningHeaderRow(rows);
 
   if (!header) {
     throw new Error(
@@ -307,23 +383,140 @@ function analyzePlanningSheet(
   };
 }
 
+function parsePersonnelSheet(workbook: XLSX.WorkBook, fileName: string): PersonnelIndex {
+  const sheetName = findSheet(workbook, PERSONNEL_SHEET_NAME);
+
+  if (!sheetName) {
+    throw new Error('I could not find a sheet named "Personeel" in the personnel file.');
+  }
+
+  const worksheet = workbook.Sheets[sheetName];
+  const rows = XLSX.utils.sheet_to_json(worksheet, {
+    header: 1,
+    defval: "",
+    blankrows: false,
+    raw: false,
+  }) as unknown[][];
+
+  if (rows.length === 0) {
+    throw new Error('The "Personeel" sheet is empty.');
+  }
+
+  const columns = findPersonnelColumnIndexes(rows[0]);
+
+  if (!columns) {
+    throw new Error('I found the Personeel sheet, but could not find the headers "Voornaam", "Naam" and "Planning Naam" on row 1.');
+  }
+
+  const records = new Map<string, PersonnelRecord>();
+  let usableRecords = 0;
+
+  for (const row of rows.slice(1)) {
+    const planningName = cellText(row[columns.planningNameColumnIndex]);
+
+    if (!planningName) {
+      continue;
+    }
+
+    const displayName = formatPersonnelName(
+      cellText(row[columns.lastNameColumnIndex]),
+      cellText(row[columns.firstNameColumnIndex]),
+    );
+
+    if (!displayName) {
+      continue;
+    }
+
+    const key = normalize(planningName);
+
+    if (!records.has(key)) {
+      records.set(key, {
+        planningName,
+        displayName,
+        type: columns.typeColumnIndex === -1 ? "" : cellText(row[columns.typeColumnIndex]),
+      });
+    }
+
+    usableRecords += 1;
+  }
+
+  return { fileName, sheetName, records, usableRecords };
+}
+
+function shouldExcludePersonnelCheck(summaryRow: { cleaner: string; agencyCode?: string }): boolean {
+  if (summaryRow.agencyCode && PERSONNEL_CHECK_EXCLUDED_AGENCY_CODES.has(summaryRow.agencyCode)) {
+    return true;
+  }
+
+  const normalizedCleaner = summaryRow.cleaner.trim().toUpperCase();
+
+  return Array.from(PERSONNEL_CHECK_EXCLUDED_AGENCY_CODES).some((prefix) => normalizedCleaner.startsWith(prefix));
+}
+
+function addPersonnelMatch(
+  row: BaseCleanerSummary,
+  personnelRecords: Map<string, PersonnelRecord>,
+): CleanerSummary {
+  const personnelCheckExcluded = shouldExcludePersonnelCheck(row);
+  const personnelMatch = personnelCheckExcluded ? null : personnelRecords.get(normalize(row.cleaner)) ?? null;
+
+  return {
+    ...row,
+    personnelName: personnelMatch?.displayName ?? null,
+    personnelMatched: Boolean(personnelMatch),
+    personnelCheckExcluded,
+    members: row.members?.map((member) => addPersonnelMatch(member, personnelRecords)),
+  };
+}
+
+function enrichWithPersonnel(
+  planningResult: PlanningAnalysisWithoutPersonnel,
+  personnelIndex: PersonnelIndex,
+): AnalysisResult {
+  const summary = planningResult.summary.map((summaryRow) => addPersonnelMatch(summaryRow, personnelIndex.records));
+  const topLevelRowsToCheck = summary.filter((row) => !row.personnelCheckExcluded);
+
+  return {
+    ...planningResult,
+    personnelFileName: personnelIndex.fileName,
+    personnelSheetName: personnelIndex.sheetName,
+    personnelRecords: personnelIndex.usableRecords,
+    personnelMatchedRows: topLevelRowsToCheck.filter((row) => row.personnelMatched).length,
+    personnelUnmatchedRows: topLevelRowsToCheck.filter((row) => !row.personnelMatched).length,
+    personnelExcludedRows: summary.filter((row) => row.personnelCheckExcluded).length,
+    summary,
+  };
+}
+
+function isUploadedFile(value: FormDataEntryValue | null): value is File {
+  return Boolean(value && typeof value !== "string" && "arrayBuffer" in value);
+}
+
 export async function POST(request: Request) {
   try {
     const formData = await request.formData();
-    const uploadedFile = formData.get("file");
+    const uploadedPlanningFile = formData.get("planningFile") ?? formData.get("file");
+    const uploadedPersonnelFile = formData.get("personnelFile");
 
-    if (!uploadedFile || typeof uploadedFile === "string" || !("arrayBuffer" in uploadedFile)) {
-      return NextResponse.json({ error: "Upload an Excel file first." }, { status: 400 });
+    if (!isUploadedFile(uploadedPlanningFile)) {
+      return NextResponse.json({ error: "Upload the Planning Excel file first." }, { status: 400 });
     }
 
-    const file = uploadedFile as File;
-    const fileBytes = new Uint8Array(await file.arrayBuffer());
-    const workbook = XLSX.read(fileBytes, { type: "array", cellDates: true });
-    const result = analyzePlanningSheet(workbook, file.name);
+    if (!isUploadedFile(uploadedPersonnelFile)) {
+      return NextResponse.json({ error: "Upload the Personeel Excel file first." }, { status: 400 });
+    }
+
+    const planningBytes = new Uint8Array(await uploadedPlanningFile.arrayBuffer());
+    const personnelBytes = new Uint8Array(await uploadedPersonnelFile.arrayBuffer());
+    const planningWorkbook = XLSX.read(planningBytes, { type: "array", cellDates: true });
+    const personnelWorkbook = XLSX.read(personnelBytes, { type: "array", cellDates: true });
+    const planningResult = analyzePlanningSheet(planningWorkbook, uploadedPlanningFile.name);
+    const personnelIndex = parsePersonnelSheet(personnelWorkbook, uploadedPersonnelFile.name);
+    const result = enrichWithPersonnel(planningResult, personnelIndex);
 
     return NextResponse.json(result);
   } catch (error) {
-    const message = error instanceof Error ? error.message : "Something went wrong while reading the Excel file.";
+    const message = error instanceof Error ? error.message : "Something went wrong while reading the Excel files.";
     return NextResponse.json({ error: message }, { status: 400 });
   }
 }
